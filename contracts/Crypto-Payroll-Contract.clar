@@ -1,0 +1,360 @@
+(define-constant contract-owner tx-sender)
+(define-constant err-owner-only (err u100))
+(define-constant err-not-found (err u101))
+(define-constant err-already-exists (err u102))
+(define-constant err-insufficient-funds (err u103))
+(define-constant err-invalid-amount (err u104))
+(define-constant err-payment-not-due (err u105))
+(define-constant err-unauthorized (err u106))
+(define-constant err-invalid-deduction (err u107))
+
+(define-data-var company-name (string-ascii 50) "")
+(define-data-var next-employee-id uint u1)
+(define-data-var company-balance uint u0)
+
+(define-map employees
+    { employee-id: uint }
+    {
+        wallet: principal,
+        name: (string-ascii 50),
+        salary: uint,
+        payment-frequency: uint,
+        last-payment-block: uint,
+        total-deductions: uint,
+        is-active: bool,
+    }
+)
+
+(define-map employee-by-wallet
+    { wallet: principal }
+    { employee-id: uint }
+)
+
+(define-map deduction-types
+    { deduction-id: uint }
+    {
+        name: (string-ascii 30),
+        percentage: uint,
+        is-active: bool,
+    }
+)
+
+(define-map employee-deductions
+    {
+        employee-id: uint,
+        deduction-id: uint,
+    }
+    { amount: uint }
+)
+
+(define-map payment-history
+    {
+        employee-id: uint,
+        payment-id: uint,
+    }
+    {
+        amount: uint,
+        gross-amount: uint,
+        deductions: uint,
+        payment-block: uint,
+    }
+)
+
+(define-data-var next-deduction-id uint u1)
+(define-data-var next-payment-id uint u1)
+
+(define-public (initialize-company (name (string-ascii 50)))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (ok (var-set company-name name))
+    )
+)
+
+(define-public (deposit-funds (amount uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (> amount u0) err-invalid-amount)
+        (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+        (var-set company-balance (+ (var-get company-balance) amount))
+        (ok amount)
+    )
+)
+
+(define-public (add-employee
+        (wallet principal)
+        (name (string-ascii 50))
+        (salary uint)
+        (payment-frequency uint)
+    )
+    (let (
+            (employee-id (var-get next-employee-id))
+            (current-block stacks-block-height)
+        )
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (> salary u0) err-invalid-amount)
+        (asserts! (> payment-frequency u0) err-invalid-amount)
+        (asserts! (is-none (map-get? employee-by-wallet { wallet: wallet }))
+            err-already-exists
+        )
+
+        (map-set employees { employee-id: employee-id } {
+            wallet: wallet,
+            name: name,
+            salary: salary,
+            payment-frequency: payment-frequency,
+            last-payment-block: current-block,
+            total-deductions: u0,
+            is-active: true,
+        })
+
+        (map-set employee-by-wallet { wallet: wallet } { employee-id: employee-id })
+
+        (var-set next-employee-id (+ employee-id u1))
+        (ok employee-id)
+    )
+)
+
+(define-public (deactivate-employee (employee-id uint))
+    (let ((employee (unwrap! (map-get? employees { employee-id: employee-id }) err-not-found)))
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (map-set employees { employee-id: employee-id }
+            (merge employee { is-active: false })
+        )
+        (ok true)
+    )
+)
+
+(define-public (update-salary
+        (employee-id uint)
+        (new-salary uint)
+    )
+    (let ((employee (unwrap! (map-get? employees { employee-id: employee-id }) err-not-found)))
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (> new-salary u0) err-invalid-amount)
+        (asserts! (get is-active employee) err-not-found)
+
+        (map-set employees { employee-id: employee-id }
+            (merge employee { salary: new-salary })
+        )
+        (ok new-salary)
+    )
+)
+
+(define-public (add-deduction-type
+        (name (string-ascii 30))
+        (percentage uint)
+    )
+    (let ((deduction-id (var-get next-deduction-id)))
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (<= percentage u10000) err-invalid-deduction)
+
+        (map-set deduction-types { deduction-id: deduction-id } {
+            name: name,
+            percentage: percentage,
+            is-active: true,
+        })
+
+        (var-set next-deduction-id (+ deduction-id u1))
+        (ok deduction-id)
+    )
+)
+
+(define-public (assign-deduction
+        (employee-id uint)
+        (deduction-id uint)
+    )
+    (let (
+            (employee (unwrap! (map-get? employees { employee-id: employee-id })
+                err-not-found
+            ))
+            (deduction (unwrap! (map-get? deduction-types { deduction-id: deduction-id })
+                err-not-found
+            ))
+            (deduction-amount (/ (* (get salary employee) (get percentage deduction)) u10000))
+        )
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (get is-active employee) err-not-found)
+        (asserts! (get is-active deduction) err-not-found)
+
+        (map-set employee-deductions {
+            employee-id: employee-id,
+            deduction-id: deduction-id,
+        } { amount: deduction-amount }
+        )
+
+        (ok deduction-amount)
+    )
+)
+
+(define-private (calculate-total-deductions (employee-id uint))
+    (let (
+            (deduction-1 (default-to u0
+                (get amount
+                    (map-get? employee-deductions {
+                        employee-id: employee-id,
+                        deduction-id: u1,
+                    })
+                )))
+            (deduction-2 (default-to u0
+                (get amount
+                    (map-get? employee-deductions {
+                        employee-id: employee-id,
+                        deduction-id: u2,
+                    })
+                )))
+            (deduction-3 (default-to u0
+                (get amount
+                    (map-get? employee-deductions {
+                        employee-id: employee-id,
+                        deduction-id: u3,
+                    })
+                )))
+            (deduction-4 (default-to u0
+                (get amount
+                    (map-get? employee-deductions {
+                        employee-id: employee-id,
+                        deduction-id: u4,
+                    })
+                )))
+            (deduction-5 (default-to u0
+                (get amount
+                    (map-get? employee-deductions {
+                        employee-id: employee-id,
+                        deduction-id: u5,
+                    })
+                )))
+        )
+        (+ deduction-1
+            (+ deduction-2 (+ deduction-3 (+ deduction-4 deduction-5)))
+        )
+    )
+)
+
+(define-public (process-payroll (employee-id uint))
+    (let (
+            (employee (unwrap! (map-get? employees { employee-id: employee-id })
+                err-not-found
+            ))
+            (current-block stacks-block-height)
+            (blocks-since-last-payment (- current-block (get last-payment-block employee)))
+            (payment-due (>= blocks-since-last-payment (get payment-frequency employee)))
+            (gross-salary (get salary employee))
+            (total-deductions (calculate-total-deductions employee-id))
+            (net-salary (- gross-salary total-deductions))
+            (payment-id (var-get next-payment-id))
+        )
+        (asserts! (get is-active employee) err-not-found)
+        (asserts! payment-due err-payment-not-due)
+        (asserts! (>= (var-get company-balance) net-salary)
+            err-insufficient-funds
+        )
+
+        (try! (as-contract (stx-transfer? net-salary tx-sender (get wallet employee))))
+
+        (var-set company-balance (- (var-get company-balance) net-salary))
+
+        (map-set employees { employee-id: employee-id }
+            (merge employee {
+                last-payment-block: current-block,
+                total-deductions: (+ (get total-deductions employee) total-deductions),
+            })
+        )
+
+        (map-set payment-history {
+            employee-id: employee-id,
+            payment-id: payment-id,
+        } {
+            amount: net-salary,
+            gross-amount: gross-salary,
+            deductions: total-deductions,
+            payment-block: current-block,
+        })
+
+        (var-set next-payment-id (+ payment-id u1))
+        (ok net-salary)
+    )
+)
+
+(define-public (emergency-withdraw (amount uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (<= amount (var-get company-balance)) err-insufficient-funds)
+        (try! (as-contract (stx-transfer? amount tx-sender contract-owner)))
+        (var-set company-balance (- (var-get company-balance) amount))
+        (ok amount)
+    )
+)
+
+(define-read-only (get-employee (employee-id uint))
+    (map-get? employees { employee-id: employee-id })
+)
+
+(define-read-only (get-employee-by-wallet (wallet principal))
+    (match (map-get? employee-by-wallet { wallet: wallet })
+        employee-data (map-get? employees { employee-id: (get employee-id employee-data) })
+        none
+    )
+)
+
+(define-read-only (get-deduction-type (deduction-id uint))
+    (map-get? deduction-types { deduction-id: deduction-id })
+)
+
+(define-read-only (get-employee-deduction
+        (employee-id uint)
+        (deduction-id uint)
+    )
+    (map-get? employee-deductions {
+        employee-id: employee-id,
+        deduction-id: deduction-id,
+    })
+)
+
+(define-read-only (get-payment-history
+        (employee-id uint)
+        (payment-id uint)
+    )
+    (map-get? payment-history {
+        employee-id: employee-id,
+        payment-id: payment-id,
+    })
+)
+
+(define-read-only (get-company-balance)
+    (var-get company-balance)
+)
+
+(define-read-only (get-company-name)
+    (var-get company-name)
+)
+
+(define-read-only (is-payment-due (employee-id uint))
+    (match (map-get? employees { employee-id: employee-id })
+        employee (let (
+                (current-block stacks-block-height)
+                (blocks-since-last-payment (- current-block (get last-payment-block employee)))
+            )
+            (>= blocks-since-last-payment (get payment-frequency employee))
+        )
+        false
+    )
+)
+
+(define-read-only (calculate-net-salary (employee-id uint))
+    (match (map-get? employees { employee-id: employee-id })
+        employee (let (
+                (gross-salary (get salary employee))
+                (total-deductions (calculate-total-deductions employee-id))
+            )
+            (some (- gross-salary total-deductions))
+        )
+        none
+    )
+)
+
+(define-read-only (get-next-payment-block (employee-id uint))
+    (match (map-get? employees { employee-id: employee-id })
+        employee (some (+ (get last-payment-block employee) (get payment-frequency employee)))
+        none
+    )
+)
