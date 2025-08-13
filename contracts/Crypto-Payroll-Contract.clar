@@ -7,6 +7,8 @@
 (define-constant err-payment-not-due (err u105))
 (define-constant err-unauthorized (err u106))
 (define-constant err-invalid-deduction (err u107))
+(define-constant err-bonus-not-found (err u108))
+(define-constant err-insufficient-bonus-pool (err u109))
 
 (define-data-var company-name (string-ascii 50) "")
 (define-data-var next-employee-id uint u1)
@@ -60,8 +62,23 @@
     }
 )
 
+(define-map employee-bonuses
+    {
+        employee-id: uint,
+        bonus-id: uint,
+    }
+    {
+        amount: uint,
+        reason: (string-ascii 100),
+        bonus-block: uint,
+        is-distributed: bool,
+    }
+)
+
 (define-data-var next-deduction-id uint u1)
 (define-data-var next-payment-id uint u1)
+(define-data-var bonus-pool uint u0)
+(define-data-var next-bonus-id uint u1)
 
 (define-public (initialize-company (name (string-ascii 50)))
     (begin
@@ -356,5 +373,133 @@
     (match (map-get? employees { employee-id: employee-id })
         employee (some (+ (get last-payment-block employee) (get payment-frequency employee)))
         none
+    )
+)
+
+(define-public (fund-bonus-pool (amount uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (> amount u0) err-invalid-amount)
+        (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+        (var-set bonus-pool (+ (var-get bonus-pool) amount))
+        (ok amount)
+    )
+)
+
+(define-public (allocate-bonus
+        (employee-id uint)
+        (amount uint)
+        (reason (string-ascii 100))
+    )
+    (let (
+            (employee (unwrap! (map-get? employees { employee-id: employee-id })
+                err-not-found
+            ))
+            (bonus-id (var-get next-bonus-id))
+            (current-block stacks-block-height)
+        )
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (> amount u0) err-invalid-amount)
+        (asserts! (get is-active employee) err-not-found)
+        (asserts! (<= amount (var-get bonus-pool)) err-insufficient-bonus-pool)
+
+        (map-set employee-bonuses {
+            employee-id: employee-id,
+            bonus-id: bonus-id,
+        } {
+            amount: amount,
+            reason: reason,
+            bonus-block: current-block,
+            is-distributed: false,
+        })
+
+        (var-set bonus-pool (- (var-get bonus-pool) amount))
+        (var-set next-bonus-id (+ bonus-id u1))
+        (ok bonus-id)
+    )
+)
+
+(define-public (distribute-bonus
+        (employee-id uint)
+        (bonus-id uint)
+    )
+    (let (
+            (employee (unwrap! (map-get? employees { employee-id: employee-id })
+                err-not-found
+            ))
+            (bonus (unwrap!
+                (map-get? employee-bonuses {
+                    employee-id: employee-id,
+                    bonus-id: bonus-id,
+                })
+                err-bonus-not-found
+            ))
+            (bonus-amount (get amount bonus))
+        )
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (get is-active employee) err-not-found)
+        (asserts! (not (get is-distributed bonus)) err-already-exists)
+
+        (try! (as-contract (stx-transfer? bonus-amount tx-sender (get wallet employee))))
+
+        (map-set employee-bonuses {
+            employee-id: employee-id,
+            bonus-id: bonus-id,
+        }
+            (merge bonus { is-distributed: true })
+        )
+
+        (ok bonus-amount)
+    )
+)
+
+(define-read-only (get-bonus-pool)
+    (var-get bonus-pool)
+)
+
+(define-read-only (get-employee-bonus
+        (employee-id uint)
+        (bonus-id uint)
+    )
+    (map-get? employee-bonuses {
+        employee-id: employee-id,
+        bonus-id: bonus-id,
+    })
+)
+
+(define-read-only (calculate-total-pending-bonuses (employee-id uint))
+    (let (
+            (bonus-1 (match (map-get? employee-bonuses {
+                employee-id: employee-id,
+                bonus-id: u1,
+            })
+                bonus (if (not (get is-distributed bonus))
+                    (get amount bonus)
+                    u0
+                )
+                u0
+            ))
+            (bonus-2 (match (map-get? employee-bonuses {
+                employee-id: employee-id,
+                bonus-id: u2,
+            })
+                bonus (if (not (get is-distributed bonus))
+                    (get amount bonus)
+                    u0
+                )
+                u0
+            ))
+            (bonus-3 (match (map-get? employee-bonuses {
+                employee-id: employee-id,
+                bonus-id: u3,
+            })
+                bonus (if (not (get is-distributed bonus))
+                    (get amount bonus)
+                    u0
+                )
+                u0
+            ))
+        )
+        (+ bonus-1 (+ bonus-2 bonus-3))
     )
 )
