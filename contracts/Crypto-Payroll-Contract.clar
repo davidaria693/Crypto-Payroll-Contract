@@ -9,6 +9,9 @@
 (define-constant err-invalid-deduction (err u107))
 (define-constant err-bonus-not-found (err u108))
 (define-constant err-insufficient-bonus-pool (err u109))
+(define-constant err-advance-limit-exceeded (err u110))
+(define-constant err-advance-already-requested (err u111))
+(define-constant err-advance-not-found (err u112))
 
 (define-data-var company-name (string-ascii 50) "")
 (define-data-var next-employee-id uint u1)
@@ -75,10 +78,26 @@
     }
 )
 
+(define-map salary-advances
+    {
+        employee-id: uint,
+        advance-id: uint,
+    }
+    {
+        amount: uint,
+        request-block: uint,
+        is-approved: bool,
+        is-distributed: bool,
+        approval-block: (optional uint),
+    }
+)
+
 (define-data-var next-deduction-id uint u1)
 (define-data-var next-payment-id uint u1)
 (define-data-var bonus-pool uint u0)
 (define-data-var next-bonus-id uint u1)
+(define-data-var advance-limit-percentage uint u5000)
+(define-data-var next-advance-id uint u1)
 
 (define-public (initialize-company (name (string-ascii 50)))
     (begin
@@ -501,5 +520,240 @@
             ))
         )
         (+ bonus-1 (+ bonus-2 bonus-3))
+    )
+)
+
+(define-public (request-salary-advance (amount uint))
+    (let (
+            (employee-data (unwrap! (get-employee-by-wallet tx-sender) err-not-found))
+            (employee-id (unwrap! (map-get? employee-by-wallet { wallet: tx-sender })
+                err-not-found
+            ))
+            (employee-id-value (get employee-id employee-id))
+            (salary (get salary employee-data))
+            (max-advance (/ (* salary (var-get advance-limit-percentage)) u10000))
+            (advance-id (var-get next-advance-id))
+            (current-block stacks-block-height)
+        )
+        (asserts! (get is-active employee-data) err-not-found)
+        (asserts! (> amount u0) err-invalid-amount)
+        (asserts! (<= amount max-advance) err-advance-limit-exceeded)
+        (asserts!
+            (is-none (map-get? salary-advances {
+                employee-id: employee-id-value,
+                advance-id: advance-id,
+            }))
+            err-advance-already-requested
+        )
+
+        (map-set salary-advances {
+            employee-id: employee-id-value,
+            advance-id: advance-id,
+        } {
+            amount: amount,
+            request-block: current-block,
+            is-approved: false,
+            is-distributed: false,
+            approval-block: none,
+        })
+
+        (var-set next-advance-id (+ advance-id u1))
+        (ok advance-id)
+    )
+)
+
+(define-public (approve-salary-advance
+        (employee-id uint)
+        (advance-id uint)
+    )
+    (let (
+            (advance (unwrap!
+                (map-get? salary-advances {
+                    employee-id: employee-id,
+                    advance-id: advance-id,
+                })
+                err-advance-not-found
+            ))
+            (current-block stacks-block-height)
+        )
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (not (get is-approved advance)) err-already-exists)
+        (asserts! (not (get is-distributed advance)) err-already-exists)
+
+        (map-set salary-advances {
+            employee-id: employee-id,
+            advance-id: advance-id,
+        }
+            (merge advance {
+                is-approved: true,
+                approval-block: (some current-block),
+            })
+        )
+        (ok true)
+    )
+)
+
+(define-public (distribute-salary-advance
+        (employee-id uint)
+        (advance-id uint)
+    )
+    (let (
+            (employee (unwrap! (map-get? employees { employee-id: employee-id })
+                err-not-found
+            ))
+            (advance (unwrap!
+                (map-get? salary-advances {
+                    employee-id: employee-id,
+                    advance-id: advance-id,
+                })
+                err-advance-not-found
+            ))
+            (advance-amount (get amount advance))
+        )
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (get is-active employee) err-not-found)
+        (asserts! (get is-approved advance) err-unauthorized)
+        (asserts! (not (get is-distributed advance)) err-already-exists)
+        (asserts! (>= (var-get company-balance) advance-amount)
+            err-insufficient-funds
+        )
+
+        (try! (as-contract (stx-transfer? advance-amount tx-sender (get wallet employee))))
+        (var-set company-balance (- (var-get company-balance) advance-amount))
+
+        (map-set salary-advances {
+            employee-id: employee-id,
+            advance-id: advance-id,
+        }
+            (merge advance { is-distributed: true })
+        )
+        (ok advance-amount)
+    )
+)
+
+(define-public (update-employee-wallet (new-wallet principal))
+    (let (
+            (employee-id-data (unwrap! (map-get? employee-by-wallet { wallet: tx-sender })
+                err-not-found
+            ))
+            (employee-id (get employee-id employee-id-data))
+            (employee (unwrap! (map-get? employees { employee-id: employee-id })
+                err-not-found
+            ))
+        )
+        (asserts! (get is-active employee) err-not-found)
+        (asserts! (is-none (map-get? employee-by-wallet { wallet: new-wallet }))
+            err-already-exists
+        )
+
+        (map-delete employee-by-wallet { wallet: tx-sender })
+        (map-set employee-by-wallet { wallet: new-wallet } { employee-id: employee-id })
+        (map-set employees { employee-id: employee-id }
+            (merge employee { wallet: new-wallet })
+        )
+        (ok new-wallet)
+    )
+)
+
+(define-public (set-advance-limit-percentage (percentage uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (<= percentage u10000) err-invalid-amount)
+        (var-set advance-limit-percentage percentage)
+        (ok percentage)
+    )
+)
+
+(define-read-only (get-my-employee-data)
+    (get-employee-by-wallet tx-sender)
+)
+
+(define-read-only (get-my-payment-history (payment-id uint))
+    (match (map-get? employee-by-wallet { wallet: tx-sender })
+        employee-id-data (map-get? payment-history {
+            employee-id: (get employee-id employee-id-data),
+            payment-id: payment-id,
+        })
+        none
+    )
+)
+
+(define-read-only (get-my-next-payment-info)
+    (match (get-employee-by-wallet tx-sender)
+        employee (let (
+                (employee-id-data (unwrap! (map-get? employee-by-wallet { wallet: tx-sender })
+                    (err u404)
+                ))
+                (employee-id (get employee-id employee-id-data))
+                (current-block stacks-block-height)
+                (blocks-since-last-payment (- current-block (get last-payment-block employee)))
+                (payment-frequency (get payment-frequency employee))
+                (next-payment-block (+ (get last-payment-block employee) payment-frequency))
+                (is-due (>= blocks-since-last-payment payment-frequency))
+                (net-salary (calculate-net-salary employee-id))
+            )
+            (ok {
+                next-payment-block: next-payment-block,
+                is-payment-due: is-due,
+                blocks-until-payment: (if is-due
+                    u0
+                    (- payment-frequency blocks-since-last-payment)
+                ),
+                estimated-net-salary: net-salary,
+            })
+        )
+        (err u404)
+    )
+)
+
+(define-read-only (get-salary-advance
+        (employee-id uint)
+        (advance-id uint)
+    )
+    (map-get? salary-advances {
+        employee-id: employee-id,
+        advance-id: advance-id,
+    })
+)
+
+(define-read-only (get-my-pending-advances)
+    (match (map-get? employee-by-wallet { wallet: tx-sender })
+        employee-id-data (let (
+                (employee-id (get employee-id employee-id-data))
+                (advance-1 (map-get? salary-advances {
+                    employee-id: employee-id,
+                    advance-id: u1,
+                }))
+                (advance-2 (map-get? salary-advances {
+                    employee-id: employee-id,
+                    advance-id: u2,
+                }))
+                (advance-3 (map-get? salary-advances {
+                    employee-id: employee-id,
+                    advance-id: u3,
+                }))
+            )
+            {
+                advance-1: advance-1,
+                advance-2: advance-2,
+                advance-3: advance-3,
+            }
+        )
+        {
+            advance-1: none,
+            advance-2: none,
+            advance-3: none,
+        }
+    )
+)
+
+(define-read-only (get-advance-limit-percentage)
+    (var-get advance-limit-percentage)
+)
+
+(define-read-only (calculate-max-advance-amount (employee-id uint))
+    (match (map-get? employees { employee-id: employee-id })
+        employee (some (/ (* (get salary employee) (var-get advance-limit-percentage)) u10000))
+        none
     )
 )
