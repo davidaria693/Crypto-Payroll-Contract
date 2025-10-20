@@ -9,6 +9,11 @@
 (define-constant err-invalid-deduction (err u107))
 (define-constant err-bonus-not-found (err u108))
 (define-constant err-insufficient-bonus-pool (err u109))
+(define-constant err-review-not-found (err u110))
+(define-constant err-review-already-exists (err u111))
+(define-constant err-invalid-rating (err u112))
+(define-constant err-review-period-not-due (err u113))
+(define-constant err-reviewer-not-authorized (err u114))
 
 (define-data-var company-name (string-ascii 50) "")
 (define-data-var next-employee-id uint u1)
@@ -79,6 +84,54 @@
 (define-data-var next-payment-id uint u1)
 (define-data-var bonus-pool uint u0)
 (define-data-var next-bonus-id uint u1)
+(define-data-var next-review-id uint u1)
+(define-data-var review-frequency uint u4320)
+
+;; Performance Review System Maps
+(define-map performance-reviews
+    {
+        employee-id: uint,
+        review-id: uint,
+    }
+    {
+        reviewer: principal,
+        rating: uint,
+        goals-met: uint,
+        strengths: (string-ascii 200),
+        improvements: (string-ascii 200),
+        review-block: uint,
+        next-review-due: uint,
+        is-completed: bool,
+    }
+)
+
+(define-map review-goals
+    {
+        employee-id: uint,
+        goal-id: uint,
+    }
+    {
+        description: (string-ascii 150),
+        target-value: uint,
+        current-value: uint,
+        deadline-block: uint,
+        is-achieved: bool,
+        set-block: uint,
+    }
+)
+
+(define-map employee-ratings
+    { employee-id: uint }
+    {
+        current-rating: uint,
+        total-reviews: uint,
+        average-rating: uint,
+        last-review-block: uint,
+        performance-trend: (string-ascii 20),
+    }
+)
+
+(define-data-var next-goal-id uint u1)
 
 (define-public (initialize-company (name (string-ascii 50)))
     (begin
@@ -502,4 +555,247 @@
         )
         (+ bonus-1 (+ bonus-2 bonus-3))
     )
+)
+
+;; =============================================
+;; Performance Review System Functions
+;; =============================================
+
+;; Create performance goals for an employee
+(define-public (set-performance-goal
+        (employee-id uint)
+        (description (string-ascii 150))
+        (target-value uint)
+        (deadline-blocks uint)
+    )
+    (let (
+            (employee (unwrap! (map-get? employees { employee-id: employee-id }) err-not-found))
+            (goal-id (var-get next-goal-id))
+            (current-block stacks-block-height)
+            (deadline-block (+ current-block deadline-blocks))
+        )
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (get is-active employee) err-not-found)
+        (asserts! (> target-value u0) err-invalid-amount)
+
+        (map-set review-goals {
+            employee-id: employee-id,
+            goal-id: goal-id,
+        } {
+            description: description,
+            target-value: target-value,
+            current-value: u0,
+            deadline-block: deadline-block,
+            is-achieved: false,
+            set-block: current-block,
+        })
+
+        (var-set next-goal-id (+ goal-id u1))
+        (ok goal-id)
+    )
+)
+
+;; Update goal progress
+(define-public (update-goal-progress
+        (employee-id uint)
+        (goal-id uint)
+        (current-value uint)
+    )
+    (let (
+            (goal (unwrap! (map-get? review-goals {
+                employee-id: employee-id,
+                goal-id: goal-id,
+            }) err-not-found))
+            (is-achieved (>= current-value (get target-value goal)))
+        )
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (<= current-value (get target-value goal)) err-invalid-amount)
+
+        (map-set review-goals {
+            employee-id: employee-id,
+            goal-id: goal-id,
+        }
+            (merge goal {
+                current-value: current-value,
+                is-achieved: is-achieved,
+            })
+        )
+        (ok is-achieved)
+    )
+)
+
+;; Conduct performance review
+(define-public (conduct-performance-review
+        (employee-id uint)
+        (rating uint)
+        (goals-met uint)
+        (strengths (string-ascii 200))
+        (improvements (string-ascii 200))
+    )
+    (let (
+            (employee (unwrap! (map-get? employees { employee-id: employee-id }) err-not-found))
+            (review-id (var-get next-review-id))
+            (current-block stacks-block-height)
+            (next-review-block (+ current-block (var-get review-frequency)))
+            (existing-rating (map-get? employee-ratings { employee-id: employee-id }))
+        )
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (get is-active employee) err-not-found)
+        (asserts! (and (>= rating u1) (<= rating u5)) err-invalid-rating)
+        (asserts! (<= goals-met u100) err-invalid-amount)
+
+        ;; Create performance review record
+        (map-set performance-reviews {
+            employee-id: employee-id,
+            review-id: review-id,
+        } {
+            reviewer: tx-sender,
+            rating: rating,
+            goals-met: goals-met,
+            strengths: strengths,
+            improvements: improvements,
+            review-block: current-block,
+            next-review-due: next-review-block,
+            is-completed: true,
+        })
+
+        ;; Update employee ratings
+        (match existing-rating
+            current-data (let (
+                    (total-reviews (+ (get total-reviews current-data) u1))
+                    (new-average (/ (+ (* (get average-rating current-data) (get total-reviews current-data)) rating) total-reviews))
+                    (trend (if (> rating (get current-rating current-data))
+                        "improving"
+                        (if (< rating (get current-rating current-data))
+                            "declining"
+                            "stable"
+                        )
+                    ))
+                )
+                (map-set employee-ratings { employee-id: employee-id } {
+                    current-rating: rating,
+                    total-reviews: total-reviews,
+                    average-rating: new-average,
+                    last-review-block: current-block,
+                    performance-trend: trend,
+                })
+            )
+            ;; First review for this employee
+            (map-set employee-ratings { employee-id: employee-id } {
+                current-rating: rating,
+                total-reviews: u1,
+                average-rating: rating,
+                last-review-block: current-block,
+                performance-trend: "new",
+            })
+        )
+
+        (var-set next-review-id (+ review-id u1))
+        (ok review-id)
+    )
+)
+
+;; Check if performance review is due
+(define-public (is-performance-review-due (employee-id uint))
+    (let (
+            (employee (unwrap! (map-get? employees { employee-id: employee-id }) err-not-found))
+            (rating-data (map-get? employee-ratings { employee-id: employee-id }))
+            (current-block stacks-block-height)
+        )
+        (asserts! (get is-active employee) err-not-found)
+        
+        (match rating-data
+            data (ok (>= current-block (+ (get last-review-block data) (var-get review-frequency))))
+            ;; No previous review - due immediately
+            (ok true)
+        )
+    )
+)
+
+;; Set review frequency (in blocks)
+(define-public (set-review-frequency (frequency uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (> frequency u0) err-invalid-amount)
+        (var-set review-frequency frequency)
+        (ok frequency)
+    )
+)
+
+;; Get employee performance summary
+(define-read-only (get-employee-performance-summary (employee-id uint))
+    (let (
+            (employee (map-get? employees { employee-id: employee-id }))
+            (rating-data (map-get? employee-ratings { employee-id: employee-id }))
+            (latest-review (map-get? performance-reviews {
+                employee-id: employee-id,
+                review-id: (- (var-get next-review-id) u1),
+            }))
+        )
+        {
+            employee: employee,
+            ratings: rating-data,
+            latest-review: latest-review,
+        }
+    )
+)
+
+;; Get performance review details
+(define-read-only (get-performance-review
+        (employee-id uint)
+        (review-id uint)
+    )
+    (map-get? performance-reviews {
+        employee-id: employee-id,
+        review-id: review-id,
+    })
+)
+
+;; Get employee goals
+(define-read-only (get-employee-goal
+        (employee-id uint)
+        (goal-id uint)
+    )
+    (map-get? review-goals {
+        employee-id: employee-id,
+        goal-id: goal-id,
+    })
+)
+
+;; Get employee rating history
+(define-read-only (get-employee-rating-history (employee-id uint))
+    (map-get? employee-ratings { employee-id: employee-id })
+)
+
+;; Calculate goal achievement percentage
+(define-read-only (calculate-goal-achievement (employee-id uint) (goal-id uint))
+    (match (map-get? review-goals {
+        employee-id: employee-id,
+        goal-id: goal-id,
+    })
+        goal (let (
+                (target (get target-value goal))
+                (current (get current-value goal))
+            )
+            (if (> target u0)
+                (some (/ (* current u100) target))
+                none
+            )
+        )
+        none
+    )
+)
+
+;; Get review frequency setting
+(define-read-only (get-review-frequency)
+    (var-get review-frequency)
+)
+
+;; Get next review IDs
+(define-read-only (get-next-review-id)
+    (var-get next-review-id)
+)
+
+(define-read-only (get-next-goal-id)
+    (var-get next-goal-id)
 )
